@@ -589,6 +589,43 @@ static void handle_command(char *line) {
         reply("ERR command\n");
 }
 
+void app_main(void) {
+#ifdef BIT_UI
+    void bit_app_main(void);
+    bit_app_main(); /* CircuitMess Bit: own startup (below), never returns */
+    return;
+#endif
+    esp_log_level_set("*", ESP_LOG_NONE);
+    esp_err_t e = nvs_flash_init();
+    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        e = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(e);
+#ifdef T3_UI
+    t3_ui_start();
+#endif
+    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 8192, .rx_buffer_size = 8192};
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_NULL));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
+    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
+    prepare_rx();
+    esp_log_level_set("*", ESP_LOG_NONE);
+    /* USB may be unplugged when the host uses the UART bridge. */
+    (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
+    burst_serial_init();
+    ring_capture_init();
+    burst_serial_serve(handle_command);
+}
+
 #ifdef BIT_UI
 /* ---- Bit handheld UI hooks (on-device spectrum/waterfall, no host protocol) ---- */
 #include "bit_radio.h"
@@ -645,7 +682,7 @@ unsigned bit_radio_gain_max(void) {
     return gain_max();
 }
 
-void app_main(void) {
+void bit_app_main(void) {
     esp_log_level_set("*", ESP_LOG_NONE);
     esp_err_t e = nvs_flash_init();
     if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -687,37 +724,5 @@ void app_main(void) {
         prepare_rx();
         bit_ui_run(); /* never returns */
     }
-}
-#else
-void app_main(void) {
-    esp_log_level_set("*", ESP_LOG_NONE);
-    esp_err_t e = nvs_flash_init();
-    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        e = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(e);
-#ifdef T3_UI
-    t3_ui_start();
-#endif
-    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 8192, .rx_buffer_size = 8192};
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_NULL));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
-    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
-    prepare_rx();
-    esp_log_level_set("*", ESP_LOG_NONE);
-    /* USB may be unplugged when the host uses the UART bridge. */
-    (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
-    burst_serial_init();
-    ring_capture_init();
-    burst_serial_serve(handle_command);
 }
 #endif /* BIT_UI */
