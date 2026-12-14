@@ -1,0 +1,53 @@
+# Bit fork of ESP-SDR (branch `bit-ui`)
+
+Additions on top of upstream [ESP-SDR](https://github.com/ESPARGOS/esp-sdr) for the
+**CircuitMess Bit** (rev 3, ESP32-S3) and the **LilyGO T3-S3 V1.2** (ESP32-S3 + SX1262).
+Upstream code is unchanged unless gated by `BIT_UI` / `T3_UI`. License: GPL-3.0 (as upstream).
+
+## Builds
+
+```sh
+. ~/esp/esp-idf-sdr/export.sh          # ESP-IDF at the commit pinned in firmware-targets.json
+
+# CircuitMess Bit (BIT_UI, default ON): 16 MB flash, NimBLE, 5 boot modes
+idf.py -B build-s3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3" build
+./flash-bit.sh                          # esptool --no-stub (the stub crashes over the Bit's USB)
+
+# LilyGO T3-S3: stock protocol + front panel + SX1262 commands
+idf.py -B build-s3-t3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3-t3/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.stock;sdkconfig.defaults.esp32s3.stock;sdkconfig.defaults.t3" \
+  -DBIT_UI=OFF -DT3_UI=ON build
+# flash with esptool ... --after watchdog-reset (USB RTS resets land in download mode on this board)
+
+# Plain upstream S3 firmware
+idf.py -B build-s3-stock -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3-stock/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.stock;sdkconfig.defaults.esp32s3.stock" -DBIT_UI=OFF build
+```
+
+`sdkconfig.defaults.stock` / `sdkconfig.defaults.esp32s3.stock` are upstream's defaults at 3ab3b65
+(`sdkconfig.defaults.esp32s3` carries Bit-specific additions).
+
+## Bit firmware (`BIT_UI`, `main/targets/esp32s3/bit_*.c`)
+
+Boot modes, switched by a reboot with the mode kept in RTC memory (settings → Mode, or USB bytes
+`P` spectrum, `S` sniffer, `B` BLE, `C` camera, `H` host; `I` identifies the running mode):
+
+| Mode | File | What |
+|---|---|---|
+| Spectrum | `bit_ui.c` | 1.85–2.75 GHz spectrum + waterfall from snapshot captures (16/40/80 MHz single, 120/200 MHz stitched), widest analog LPF, conjugated (mirrored) I/Q, baseline flattening, peak hold, Wi-Fi channels as resistor-colour bars, BLE advertising channels, EU band plan |
+| Wi-Fi sniffer | `bit_sniffer.c` | promiscuous 802.11, channel hopping; frames over USB as `BPK1` → `tools/bit_pcap.py`, Wireshark extcap `BiT:sniffer` (`tools/bit_sniffer_extcap.py`) |
+| BLE scanner | `bit_ble.c` | NimBLE observer, device list; `BLE1` frames → extcap `BiT:ble` (LE link layer, CRC rebuilt) |
+| Camera RX | `bit_camrx.c` | ESP32-CAM video over raw 802.11 (see `../bit-camera`), ROM TJpgDec, LED command back |
+| Host | `receiver.c` | stock ESP-SDR line protocol, burst commands only (RING/SPEC/IQS refused: their SRAM ring overlaps this build's BLE memory); GPIO0–21 protected |
+
+Memory: only the 128 KiB block around the snapshot bank (0x3fcc0000–0x3fce0000) is reserved
+(`bit_sram_guard.ld`), which leaves room for the BLE stack.
+
+## T3-S3 firmware (`T3_UI`, `t3_ui.c`, `t3_sx1262.c`)
+
+Full stock protocol (SPEC/IQS/RING kept) plus: SSD1306 status screen, BOOT page button, LED,
+battery voltage; GPIO0–18 protected; CAPS ends with `SX1262`. SX1262 line commands:
+`SX INIT`, `SX STATUS?`, `SX LORA k=v…`, `SX FSK k=v…`, `SX RX <ms>` (`SXPKT` lines), `SX SCAN f0 f1 step [rxbw] [dwell]`
+(RSSI sweep, binary), `SX TX <hex> [dBm]` (LoRa, firmware-enforced EU 863–870 MHz sub-band / power /
+duty-cycle policy). Verified on air: LoRa TX and RX (Meshtastic LongFast), 2-FSK RX of a 433.92 MHz weather station.

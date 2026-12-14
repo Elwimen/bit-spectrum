@@ -37,6 +37,16 @@ static uint64_t excluded_pins(void) {
     uint64_t mask = PINS(26, 32);
 #elif CONFIG_IDF_TARGET_ESP32S3
     uint64_t mask = PINS(26, 37);
+#ifdef BIT_UI
+    /* CircuitMess Bit: GPIO0-21 drive the display, backlight, buzzer and
+     * buttons. Only the expansion-port pins stay available to the host. */
+    mask |= PINS(0, 21);
+#endif
+#ifdef T3_UI
+    /* LilyGO T3-S3: BOOT 0, battery 1, SD 2/11/13/14, SX1262 3/5/6/7/8/33/34,
+     * OLED 17/18, LED 37 (33-37 already excluded above). */
+    mask |= PINS(0, 18);
+#endif
 #elif CONFIG_IDF_TARGET_ESP32S31
     uint64_t mask = PINS(26, 32);
 #else

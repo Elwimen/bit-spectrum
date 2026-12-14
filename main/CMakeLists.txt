@@ -42,6 +42,19 @@ endif()
 if(IDF_TARGET STREQUAL "esp32s3" OR IDF_TARGET STREQUAL "esp32c3")
     list(APPEND sources "common/rx_gain_verify.c")
 endif()
+option(BIT_UI "CircuitMess Bit on-device spectrum/waterfall UI instead of the host protocol" ON)
+option(T3_UI "LilyGO T3-S3 front panel (OLED/button/LED) on the stock protocol firmware" OFF)
+if(IDF_TARGET STREQUAL "esp32s3")
+    # Unconditional: IDF's requirement pass does not see -DT3_UI from the command line.
+    list(APPEND dependencies esp_driver_i2c esp_adc esp_driver_spi)
+endif()
+if(IDF_TARGET STREQUAL "esp32s3" AND T3_UI AND NOT BIT_UI)
+    list(APPEND sources "${target_dir}/t3_ui.c" "${target_dir}/t3_sx1262.c" "${target_dir}/bit_font.c")
+endif()
+if(IDF_TARGET STREQUAL "esp32s3" AND BIT_UI)
+    list(APPEND sources "${target_dir}/bit_ui.c" "${target_dir}/bit_lcd.c" "${target_dir}/bit_font.c" "${target_dir}/bit_sniffer.c" "${target_dir}/bit_ble.c" "${target_dir}/bit_camrx.c")
+    list(APPEND dependencies esp_driver_spi esp_ringbuf bt)
+endif()
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND sources "common/ring_capture.c" "${target_dir}/s3_fft_rnd.S" "${target_dir}/s3_unpack.S" "${target_dir}/s3_core1.S" "${target_dir}/s3_firdot.S")
     # SPEC-mode FFT; pinned submodule, the component manager stays disabled.
@@ -84,7 +97,7 @@ target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}
 
 # Keep the linker guard beside the backend whose SRAM aperture it protects.
 target_link_options(${COMPONENT_LIB} INTERFACE
-    "-T${CMAKE_CURRENT_LIST_DIR}/${target_dir}/sram_guard.ld")
+    "-T${CMAKE_CURRENT_LIST_DIR}/${target_dir}/$<IF:$<BOOL:${BIT_UI}>,bit_sram_guard.ld,sram_guard.ld>")
 if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=phy_write_gain_mem")
 endif()
@@ -113,4 +126,11 @@ endif()
 
 if(IDF_TARGET STREQUAL "esp32h2")
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=write_gain_mem")
+endif()
+
+if(IDF_TARGET STREQUAL "esp32s3" AND BIT_UI)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE "BIT_UI=1")
+endif()
+if(IDF_TARGET STREQUAL "esp32s3" AND T3_UI AND NOT BIT_UI)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE "T3_UI=1")
 endif()

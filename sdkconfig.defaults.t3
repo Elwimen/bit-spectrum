@@ -1,0 +1,6 @@
+# LilyGO T3-S3 front panel (T3_UI): the SX1262 is driven with polled SPI and the
+# OLED with I2C from a task, so their ISRs need not live in IRAM. On the S3, IRAM
+# growth pushes DRAM up into ESP-SDR's reserved ring region (sram_guard.ld).
+# CONFIG_SPI_MASTER_ISR_IN_IRAM is not set
+# CONFIG_SPI_MASTER_IN_IRAM is not set
+# CONFIG_I2C_MASTER_ISR_HANDLER_IN_IRAM is not set

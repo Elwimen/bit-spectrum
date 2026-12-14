@@ -27,11 +27,23 @@
 #include "rx_lo.h"
 #include "esp_rom_sys.h"
 #include "ring_capture.h"
+#ifdef BIT_UI
+#include "bit_radio.h"
+#endif
+#ifdef T3_UI
+#include "t3_sx1262.h"
+#include "t3_ui.h"
+#endif
 
 /* Vendor S3 adctrig uses the 64 KiB aperture at 0x3fcd0000 (MAC_DUMP_USAGE=4).
  * The continuous ring also uses the two banks below it. Keep all three, in
  * both DRAM and IRAM aliases, out of the heap and static sections. */
+#ifdef BIT_UI
+/* Bit build: snapshot captures only; reserve the dump bank's 128 KiB block. */
+SOC_RESERVE_MEMORY_REGION(0x3fcc0000, 0x3fce0000, s3_rf_dump);
+#else
 SOC_RESERVE_MEMORY_REGION(RING_BANK_BASE, RING_BANK_END, s3_rf_dump);
+#endif
 #define IQ_WORDS       16380u
 #define IQ_BUFFER      ((uint32_t *)0x3fcd0000)
 #define SRAM_OWNER_REG 0x600c101cu
@@ -441,6 +453,9 @@ static bool ring_command(const char *line) {
     }
     if (start_reply[0]) reply(start_reply);
     rx_filter_apply();
+#ifdef T3_UI
+    t3_ui_streaming(line, c.duration_ms);
+#endif
     ring_capture_run(&c, &r);
     rx_filter_restore();
     if (c.mode == RING_MODE_CAPTURE && !r.status) ring_send_capture(&r, rate);
@@ -452,7 +467,61 @@ static bool ring_command(const char *line) {
 #define BURST_MAX_RATE 6
 #include "burst_commands.h"
 
+#ifdef BIT_UI
+void bit_host_get_status(unsigned *mhz, unsigned *gain, bool *manual, int *filter) {
+    *mhz = frequency_mhz;
+    *gain = gain_code;
+    *manual = gain_mode == GAIN_MANUAL;
+    *filter = rx_filter;
+}
+
+/* Bit host mode: identify, mode switching, and refusing the continuous-capture
+ * commands, whose ring banks (0x3fcb0000-0x3fce0000) overlap BSS in this build. */
+static bool bit_host_command(const char *line) {
+    bit_host_note(line);
+    if (!strcmp(line, "I")) {
+        reply("MODE host\n");
+        return true;
+    }
+    static const struct { const char *cmd; bit_mode_t mode; } sw[] = {
+        {"P", BIT_MODE_SPECTRUM}, {"S", BIT_MODE_SNIFFER}, {"B", BIT_MODE_BLE}, {"C", BIT_MODE_CAMRX}};
+    for (unsigned i = 0; i < sizeof(sw) / sizeof(sw[0]); i++)
+        if (!strcmp(line, sw[i].cmd)) {
+            reply("OK\n");
+            bit_set_boot_mode(sw[i].mode);
+        }
+    static const char *ring_cmds[] = {"RING", "SPEC", "IQS", "DUAL", "ASSIST", "DC"};
+    for (unsigned i = 0; i < sizeof(ring_cmds) / sizeof(ring_cmds[0]); i++) {
+        size_t n = strlen(ring_cmds[i]);
+        if (!strncmp(line, ring_cmds[i], n) && (line[n] == 0 || line[n] == ' ' || line[n] == '?' ||
+                                               (n == 4 && !strncmp(line, "RINGCAP", 7)) ||
+                                               (n == 4 && !strncmp(line, "RINGINFO", 8)) ||
+                                               (n == 4 && !strncmp(line, "SPECINFO", 8)))) {
+            reply("ERR unsupported\n");
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+#ifdef T3_UI
+void t3_ui_get_status(unsigned *mhz, unsigned *gain, bool *manual, int *filter) {
+    *mhz = frequency_mhz;
+    *gain = gain_code;
+    *manual = gain_mode == GAIN_MANUAL;
+    *filter = rx_filter;
+}
+#endif
+
 static void handle_command(char *line) {
+#ifdef BIT_UI
+    if (bit_host_command(line)) return;
+#endif
+#ifdef T3_UI
+    t3_ui_note(line);
+    if (t3_sx_command(line)) return;
+#endif
     if (burst_version_command(line)) return;
     if (burst_gpio_command(line)) return;
 #ifdef FILTER_REGISTER_PROBE
@@ -463,17 +532,27 @@ static void handle_command(char *line) {
 #endif
     if (limits_command(line)) return;
     if (gain_command(line)) return;
+#ifndef BIT_UI /* Bit: ring commands refused above; keeps ring_capture's ~60 KB of buffers out of the image */
     if (ring_command(line)) return;
+#endif
     if (burst_common_command(line)) return;
     unsigned n;
     unsigned rate __attribute__((unused)); /* only the diagnostic probes use it */
     char extra;
     if (!strcmp(line, "CAPS")) {
+#ifdef BIT_UI
+        reply("CAPS VERSION GPIO UARTBAUD RXLIMITS SERIALLEASE TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 BITHOST\n");
+#else
         reply("CAPS VERSION GPIO UARTBAUD RXLIMITS SERIALLEASE "
 #if CONFIG_ESP_SDR_UART_ENABLED
               "DUALSERIAL "
 #endif
-              "TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 RING SPEC SPECN SPECCAPS SPECSTAT DCT\n");
+              "TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 RING SPEC SPECN SPECCAPS SPECSTAT DCT"
+#ifdef T3_UI
+              " SX1262" /* LilyGO T3-S3: "SX ..." commands (t3_sx1262.c) */
+#endif
+              "\n");
+#endif
     } else if (sscanf(line, "BANDWIDTH %u %c", &n, &extra) == 1 &&
                (!n || (n >= RX_BANDWIDTH_MIN && n <= RX_BANDWIDTH_MAX))) {
         rx_filter = rx_bandwidth_dcap(n);
@@ -510,6 +589,62 @@ static void handle_command(char *line) {
         reply("ERR command\n");
 }
 
+#ifdef BIT_UI
+/* ---- Bit handheld UI hooks (on-device spectrum/waterfall, no host protocol) ---- */
+#include "bit_radio.h"
+
+bool bit_radio_capture(unsigned n, unsigned divider) {
+    if (n > IQ_WORDS) n = IQ_WORDS;
+    prepare_rx();
+    if (!gain_applied) return false;
+    for (unsigned j = 0; j < n; j++) IQ_BUFFER[j] = 0xa5a0055au;
+    rx_filter_apply();
+    uint32_t owner = REG_READ(SRAM_OWNER_REG);
+    int64_t start = esp_timer_get_time();
+    REG_WRITE(0x60033d5c, 0);
+    REG_WRITE(0x60033d90, 0u | (1u << 6) | (2u << 12) | (3u << 18));
+    REG_WRITE(SRAM_OWNER_REG, (owner & ~15u) | 4u);
+    uint32_t rate_bits = divider == 1 ? (1u << 15) : divider == 6 ? (1u << 16) : 0;
+    uint32_t ctrl = 0x80000000u | rate_bits | n;
+    REG_WRITE(0x60033d5c, ctrl);
+    REG_WRITE(0x60033d5c, ctrl | (1u << 19));
+    REG_WRITE(0x60033d5c, ctrl);
+    while (!(REG_READ(0x60033d5c) & (1u << 18)) && esp_timer_get_time() - start < 20000) {}
+    bool done = (REG_READ(0x60033d5c) & (1u << 18)) != 0;
+    REG_WRITE(0x60033d5c, 0);
+    REG_WRITE(SRAM_OWNER_REG, owner);
+    rx_filter_restore();
+    if (!done) return false;
+    for (unsigned j = 0; j < n; j++)
+        if (IQ_BUFFER[j] == 0xa5a0055au) return false;
+    return true;
+}
+
+const uint32_t *bit_radio_samples(void) {
+    return IQ_BUFFER;
+}
+
+void bit_radio_tune(unsigned mhz) {
+    if (mhz == frequency_mhz && rx_ready) return;
+    frequency_mhz = mhz;
+    rx_ready = false;
+    prepare_rx();
+}
+
+void bit_radio_set_gain(bool manual, unsigned code) {
+    gain_mode = manual ? GAIN_MANUAL : GAIN_HARDWARE;
+    gain_code = code;
+    gain_reconfigure();
+}
+
+void bit_radio_set_bandwidth(int mhz) {
+    rx_filter = mhz < 0 ? -1 : (int)rx_bandwidth_dcap((unsigned)mhz);
+}
+
+unsigned bit_radio_gain_max(void) {
+    return gain_max();
+}
+
 void app_main(void) {
     esp_log_level_set("*", ESP_LOG_NONE);
     esp_err_t e = nvs_flash_init();
@@ -518,6 +653,53 @@ void app_main(void) {
         e = nvs_flash_init();
     }
     ESP_ERROR_CHECK(e);
+    bit_ui_early_init(); /* backlight off, buzzer quiet, buttons before the radio spike */
+    const bit_mode_t mode = bit_boot_mode();
+    if (mode == BIT_MODE_BLE) {
+        bit_ui_common_init();
+        bit_ble_run(); /* Bluetooth LE only: Wi-Fi is never started */
+    }
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_NULL));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
+    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
+    if (mode == BIT_MODE_HOST) {
+        /* Stock ESP-SDR protocol. burst_serial drives the USB FIFO directly, so
+         * no USB driver and no printf here. Continuous (ring) commands are
+         * refused: their SRAM banks overlap this build's BSS (see bit_host_command). */
+        bit_lcd_on();
+        bit_host_ui_start();
+        prepare_rx();
+        burst_serial_init();
+        burst_serial_serve(handle_command);
+    }
+    bit_ui_common_init();
+    if (mode == BIT_MODE_SNIFFER) {
+        bit_sniffer_run(); /* normal 802.11 receive path: never touch the SDR tuning */
+    } else if (mode == BIT_MODE_CAMRX) {
+        bit_camrx_run();   /* ESP32-CAM video over raw 802.11 */
+    } else {
+        prepare_rx();
+        bit_ui_run(); /* never returns */
+    }
+}
+#else
+void app_main(void) {
+    esp_log_level_set("*", ESP_LOG_NONE);
+    esp_err_t e = nvs_flash_init();
+    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        e = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(e);
+#ifdef T3_UI
+    t3_ui_start();
+#endif
     usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 8192, .rx_buffer_size = 8192};
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -538,3 +720,4 @@ void app_main(void) {
     ring_capture_init();
     burst_serial_serve(handle_command);
 }
+#endif /* BIT_UI */
