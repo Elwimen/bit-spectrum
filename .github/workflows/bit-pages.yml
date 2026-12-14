@@ -1,0 +1,84 @@
+# Builds the CircuitMess Bit, LilyGO T3-S3 and plain ESP32-S3 images of this fork and
+# publishes them on GitHub Pages for the web flasher (https://elwimen.github.io/esp-web-flasher/).
+name: Bit images to Pages
+
+on:
+  push:
+    branches: [bit-ui]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: bit-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - id: idf
+        name: ESP-IDF commit pinned for esp32s3
+        run: echo "ref=$(python3 -c "import json;print(next(p['idf_ref'] for p in json.load(open('firmware-targets.json'))['profiles'] if p['id']=='esp32s3'))")" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: espressif/esp-idf
+          ref: ${{ steps.idf.outputs.ref }}
+          path: .esp-idf
+          submodules: recursive
+      - uses: actions/cache@v4
+        with:
+          path: ~/.espressif
+          key: idf-${{ runner.os }}-${{ steps.idf.outputs.ref }}-esp32s3
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git wget flex bison gperf cmake ninja-build ccache libffi-dev libssl-dev python3-venv libusb-1.0-0
+      - name: Install ESP-IDF tools
+        run: .esp-idf/install.sh esp32s3
+      - name: Build Bit, T3-S3 and stock images
+        shell: bash
+        run: |
+          source .esp-idf/export.sh
+          idf.py -B build-s3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3/sdkconfig \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3" build
+          idf.py -B build-s3-t3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3-t3/sdkconfig \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.stock;sdkconfig.defaults.esp32s3.stock;sdkconfig.defaults.t3" \
+            -DBIT_UI=OFF -DT3_UI=ON build
+          idf.py -B build-s3-stock -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3-stock/sdkconfig \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.stock;sdkconfig.defaults.esp32s3.stock" -DBIT_UI=OFF build
+          mkdir -p site/firmware
+          python tools/bit_merge.py build-s3 site/firmware/bit-spectrum-bit.bin
+          python tools/bit_merge.py build-s3-t3 site/firmware/bit-spectrum-t3s3.bin
+          python tools/bit_merge.py build-s3-stock site/firmware/esp-sdr-stock-esp32s3.bin
+          printf '{"commit":"%s","date":"%s"}\n' "${GITHUB_SHA::7}" "$(date -u +%Y-%m-%d)" > site/firmware/version.json
+          cat > site/index.html <<'HTML'
+          <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>bit-spectrum firmware</title>
+          <style>body{font:16px/1.5 system-ui,sans-serif;background:#0d1117;color:#e6edf3;max-width:680px;margin:40px auto;padding:0 16px}a{color:#58a6ff}</style></head>
+          <body><h1>bit-spectrum firmware images</h1>
+          <p>Flash with the <a href="https://elwimen.github.io/esp-web-flasher/">ESP32 web flasher</a> (catalog), or with esptool at offset 0x0:</p>
+          <ul><li><a href="firmware/bit-spectrum-bit.bin">bit-spectrum-bit.bin</a> — CircuitMess Bit (use ROM mode / --no-stub)</li>
+          <li><a href="firmware/bit-spectrum-t3s3.bin">bit-spectrum-t3s3.bin</a> — LilyGO T3-S3 V1.2 (reset with the watchdog)</li>
+          <li><a href="firmware/esp-sdr-stock-esp32s3.bin">esp-sdr-stock-esp32s3.bin</a> — upstream ESP-SDR, any ESP32-S3</li></ul>
+          <p>Source: <a href="https://github.com/Elwimen/bit-spectrum">github.com/Elwimen/bit-spectrum</a> (GPL-3.0, fork of ESPARGOS/esp-sdr).</p></body></html>
+          HTML
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
