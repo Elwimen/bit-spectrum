@@ -96,8 +96,13 @@ add_dependencies(${COMPONENT_LIB} esp_sdr_build_version)
 target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 # Keep the linker guard beside the backend whose SRAM aperture it protects.
+# The Bit build reserves less SRAM (bit_sram_guard.ld, esp32s3 only); every other build keeps upstream's guard.
+set(sram_guard "sram_guard.ld")
+if(IDF_TARGET STREQUAL "esp32s3" AND BIT_UI)
+    set(sram_guard "bit_sram_guard.ld")
+endif()
 target_link_options(${COMPONENT_LIB} INTERFACE
-    "-T${CMAKE_CURRENT_LIST_DIR}/${target_dir}/$<IF:$<BOOL:${BIT_UI}>,bit_sram_guard.ld,sram_guard.ld>")
+    "-T${CMAKE_CURRENT_LIST_DIR}/${target_dir}/${sram_guard}")
 if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=phy_write_gain_mem")
 endif()
