@@ -2,7 +2,8 @@
 
 Additions on top of upstream [ESP-SDR](https://github.com/ESPARGOS/esp-sdr) for the
 **CircuitMess Bit** (rev 3, ESP32-S3) and the **LilyGO T3-S3 V1.2** (ESP32-S3 + SX1262).
-Upstream code is unchanged unless gated by `BIT_UI` / `T3_UI`. License: GPL-3.0 (as upstream).
+Upstream code is unchanged unless gated by `BIT_UI` / `T3_UI`. License: GPL-3.0-or-later, as upstream (see LICENSE).
+Related: [bit-camera](https://github.com/Elwimen/bit-camera), [bit-fractal-explorer](https://github.com/Elwimen/bit-fractal-explorer).
 
 ## Builds
 
@@ -38,7 +39,7 @@ Boot modes, switched by a reboot with the mode kept in RTC memory (settings → 
 | Spectrum | `bit_ui.c` | 1.85–2.75 GHz spectrum + waterfall from snapshot captures (16/40/80 MHz single, 120/200 MHz stitched), widest analog LPF, conjugated (mirrored) I/Q, baseline flattening, peak hold, Wi-Fi channels as resistor-colour bars, BLE advertising channels, EU band plan |
 | Wi-Fi sniffer | `bit_sniffer.c` | promiscuous 802.11, channel hopping; frames over USB as `BPK1` → `tools/bit_pcap.py`, Wireshark extcap `BiT:sniffer` (`tools/bit_sniffer_extcap.py`) |
 | BLE scanner | `bit_ble.c` | NimBLE observer, device list; `BLE1` frames → extcap `BiT:ble` (LE link layer, CRC rebuilt) |
-| Camera RX | `bit_camrx.c` | ESP32-CAM video over raw 802.11 (see `../bit-camera`), ROM TJpgDec, LED command back |
+| Camera RX | `bit_camrx.c` | ESP32-CAM video over raw 802.11 (transmitter and PC viewer: [Elwimen/bit-camera](https://github.com/Elwimen/bit-camera)), ROM TJpgDec, LED command back |
 | Host | `receiver.c` | stock ESP-SDR line protocol, burst commands only (RING/SPEC/IQS refused: their SRAM ring overlaps this build's BLE memory); GPIO0–21 protected |
 
 Memory: only the 128 KiB block around the snapshot bank (0x3fcc0000–0x3fce0000) is reserved

@@ -1,3 +1,9 @@
+> **Fork for the CircuitMess Bit and LilyGO T3-S3** (branch `bit-ui`): on-device spectrum/waterfall,
+> Wi-Fi sniffer and BLE scanner with Wireshark bridges, ESP32-CAM video receiver and an ESP-SDR host mode
+> for the Bit; an OLED front panel and SX1262 (LoRa/FSK/RSSI sweep) commands for the T3-S3.
+> See **[BIT.md](BIT.md)**. Everything else is upstream [ESPARGOS/esp-sdr](https://github.com/ESPARGOS/esp-sdr),
+> GPL-3.0-or-later like upstream. Not affiliated with ESPARGOS, CircuitMess or LilyGO.
+
 # ESP-SDR firmware
 
 <img src="docs/espargos-logo.png" width="40%" align="right" alt="ESPARGOS logo">
