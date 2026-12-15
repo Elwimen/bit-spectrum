@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "bit_lcd.h"
+#include "bit_battery.h"
+#include "nvs.h"
+#include "dsps_fft2r.h"
+#include "esp_err.h"
 #include "bit_radio.h"
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
@@ -77,6 +81,10 @@ static const span_cfg_t spans[] = {
 static int span_idx = 2;
 static int center_mhz = 2442;
 static bool peak_detector = false;
+/* Reuse the RX calibration within this distance: every stitched span stays
+ * inside one calibration (bench: floor unchanged, DC removed in software). */
+#define FASTTUNE_MHZ 150
+static unsigned fasttune_mhz = FASTTUNE_MHZ;
 static float ref_offset = 0;   /* dB, Up/Down */
 static int range_db = 40;
 static bool gain_manual = false;
@@ -105,9 +113,9 @@ static void show_toast(const char *s) {
 /* ------------------------------------------------------------------ FFT */
 #define N        1024
 #define LOG2N    10
-static float win[N], tw_re[N / 2], tw_im[N / 2];
-static uint16_t bitrev[N];
-static float fre[N], fim[N];
+static float win[N];
+static float cbuf[2 * N] __attribute__((aligned(16))); /* interleaved re, im */
+static uint16_t psd_src[N]; /* psd[d] = |cbuf bin at psd_src[d]|^2 (2 x bit-reversed, fftshifted) */
 static float psd[N];
 static float row_db[LCD_W];
 static float hold_db[LCD_W];
@@ -117,42 +125,15 @@ static int base_frames;           /* frames since the baseline was reset */
 static float disp_db[LCD_W];      /* what is drawn: row_db, or row_db - base_db */
 
 static void fft_init(void) {
-    for (int i = 0; i < N; i++) {
-        win[i] = 0.5f - 0.5f * cosf(2 * (float)M_PI * i / (N - 1));
-        unsigned r = 0;
+    for (int i = 0; i < N; i++) win[i] = 0.5f - 0.5f * cosf(2 * (float)M_PI * i / (N - 1));
+    for (int d = 0; d < N; d++) {
+        unsigned k = (unsigned)d ^ (N / 2), r = 0; /* fftshift, then bit-reverse */
         for (int b = 0; b < LOG2N; b++)
-            if (i & (1 << b)) r |= 1u << (LOG2N - 1 - b);
-        bitrev[i] = r;
+            if (k & (1u << b)) r |= 1u << (LOG2N - 1 - b);
+        psd_src[d] = (uint16_t)(2 * r);
     }
-    for (int i = 0; i < N / 2; i++) {
-        tw_re[i] = cosf(2 * (float)M_PI * i / N);
-        tw_im[i] = -sinf(2 * (float)M_PI * i / N);
-    }
-}
-
-static void fft(float *re, float *im) {
-    for (int i = 0; i < N; i++) {
-        int j = bitrev[i];
-        if (j > i) {
-            float t = re[i]; re[i] = re[j]; re[j] = t;
-            t = im[i]; im[i] = im[j]; im[j] = t;
-        }
-    }
-    for (int len = 2; len <= N; len <<= 1) {
-        int half = len >> 1, step = N / len;
-        for (int i = 0; i < N; i += len) {
-            for (int k = 0; k < half; k++) {
-                float wr = tw_re[k * step], wi = tw_im[k * step];
-                int a = i + k, b = a + half;
-                float xr = re[b] * wr - im[b] * wi;
-                float xi = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - xr;
-                im[b] = im[a] - xi;
-                re[a] += xr;
-                im[a] += xi;
-            }
-        }
-    }
+    /* esp-dsp: S3 SIMD radix-2 FFT, built-in 1024-point twiddle table */
+    ESP_ERROR_CHECK(dsps_fft2r_init_fc32(NULL, N));
 }
 
 static inline float iq_i(uint32_t w) {
@@ -163,10 +144,14 @@ static inline float iq_q(uint32_t w) {
 }
 
 /* Capture at lo and fill psd[] (fftshifted, index N/2 = LO, increasing RF). */
+static uint32_t prof_us[4]; /* tune, capture, mean, segment loop (last tile, us) */
 static bool measure_tile(unsigned lo, const span_cfg_t *sc) {
+    int64_t pt0 = esp_timer_get_time();
     bit_radio_tune(lo);
+    int64_t pt1 = esp_timer_get_time();
     const unsigned segs = BIT_IQ_MAX / N; /* 15 */
     if (!bit_radio_capture(segs * N, sc->div)) return false;
+    int64_t pt2 = esp_timer_get_time();
     const uint32_t *s = bit_radio_samples();
 
     /* DC removal over the whole capture */
@@ -177,25 +162,35 @@ static bool measure_tile(unsigned lo, const span_cfg_t *sc) {
     }
     mi /= segs * N;
     mq /= segs * N;
+    int64_t pt3 = esp_timer_get_time();
 
     for (int k = 0; k < N; k++) psd[k] = 0;
     for (unsigned seg = 0; seg < segs; seg++) {
         const uint32_t *p = s + seg * N;
         for (int k = 0; k < N; k++) {
             /* conjugate: raw S3 I+jQ is mirrored (RF = LO - f) */
-            fre[k] = (iq_i(p[k]) - mi) * win[k];
-            fim[k] = -(iq_q(p[k]) - mq) * win[k];
+            cbuf[2 * k] = (iq_i(p[k]) - mi) * win[k];
+            cbuf[2 * k + 1] = (mq - iq_q(p[k])) * win[k];
         }
-        fft(fre, fim);
-        for (int k = 0; k < N; k++) {
-            float pw = fre[k] * fre[k] + fim[k] * fim[k];
-            int d = (k + N / 2) & (N - 1); /* fftshift */
-            if (peak_detector)
-                psd[d] = pw > psd[d] ? pw : psd[d];
-            else
-                psd[d] += pw / segs;
+        dsps_fft2r_fc32(cbuf, N);
+        /* output is bit-reversed; psd_src folds in the reorder and fftshift */
+        if (peak_detector) {
+            for (int d = 0; d < N; d++) {
+                const float *c = &cbuf[psd_src[d]];
+                float pw = c[0] * c[0] + c[1] * c[1];
+                if (pw > psd[d]) psd[d] = pw;
+            }
+        } else {
+            for (int d = 0; d < N; d++) {
+                const float *c = &cbuf[psd_src[d]];
+                psd[d] += c[0] * c[0] + c[1] * c[1];
+            }
         }
     }
+    if (!peak_detector)
+        for (int d = 0; d < N; d++) psd[d] *= 1.0f / segs;
+    int64_t pt4 = esp_timer_get_time();
+    prof_us[0] = pt1 - pt0; prof_us[1] = pt2 - pt1; prof_us[2] = pt3 - pt2; prof_us[3] = pt4 - pt3;
     /* LO leakage / residual DC: bridge the centre bins */
     float edge = 0.5f * (psd[N / 2 - 3] + psd[N / 2 + 3]);
     for (int k = N / 2 - 2; k <= N / 2 + 2; k++) psd[k] = edge;
@@ -437,13 +432,14 @@ static void draw(bool fresh_row) {
     lcd_fill_rect(0, 0, LCD_W, HDR_H, black);
     snprintf(h, sizeof(h), "%dMHz", center_mhz);
     lcd_text(0, 0, h, white, black);
-    lcd_text(48, 0, sc->name, cyan, black);
+    lcd_text(44, 0, sc->name, cyan, black);
     if (gain_manual)
         snprintf(h, sizeof(h), "G%d", gain_code);
     else
         snprintf(h, sizeof(h), "AGC");
-    lcd_text(80, 0, h, lcd_rgb(150, 255, 150), black);
-    lcd_text(110, 0, peak_detector ? "PK" : "AV", yellow, black);
+    lcd_text(70, 0, h, lcd_rgb(150, 255, 150), black);
+    lcd_text(94, 0, peak_detector ? "PK" : "AV", yellow, black);
+    bit_battery_draw(LCD_W - 13, 1);
 
     /* axis: 10 MHz ticks, 50 MHz long ticks, ISM band edges in red */
     lcd_fill_rect(0, AXIS_Y, LCD_W, AXIS_H, black);
@@ -545,6 +541,78 @@ static void apply_gain(void) {
     if (gain_code > (int)mx) gain_code = mx;
     if (gain_code < 0) gain_code = 0;
     bit_radio_set_gain(gain_manual, (unsigned)gain_code);
+}
+
+/* ------------------------------------------------------------------ persistence */
+/* Spectrum settings survive a power cycle in NVS ("bitui"/"spec"). Written
+ * only after they have stayed unchanged for SETTINGS_SAVE_MS (flash wear). */
+#define SETTINGS_VERSION 1
+#define SETTINGS_SAVE_MS 2000
+typedef struct {
+    uint8_t version, span_idx, palette_idx, marks_mode;
+    uint8_t peak_detector, peak_hold, flatten, gain_manual;
+    int16_t center_mhz, gain_code, range_db;
+    float ref_offset;
+} saved_settings_t;
+static saved_settings_t settings_last; /* last value seen by settings_poll */
+static uint32_t settings_changed_ms;
+static bool settings_pending;
+
+static void settings_capture(saved_settings_t *v) {
+    memset(v, 0, sizeof(*v));
+    v->version = SETTINGS_VERSION;
+    v->span_idx = (uint8_t)span_idx;
+    v->palette_idx = (uint8_t)palette_idx;
+    v->marks_mode = (uint8_t)marks_mode;
+    v->peak_detector = peak_detector;
+    v->peak_hold = peak_hold;
+    v->flatten = flatten;
+    v->gain_manual = gain_manual;
+    v->center_mhz = (int16_t)center_mhz;
+    v->gain_code = (int16_t)gain_code;
+    v->range_db = (int16_t)range_db;
+    v->ref_offset = ref_offset;
+}
+
+static void settings_load(void) {
+    nvs_handle_t h;
+    saved_settings_t v;
+    size_t len = sizeof(v);
+    if (nvs_open("bitui", NVS_READONLY, &h) != ESP_OK) return;
+    esp_err_t e = nvs_get_blob(h, "spec", &v, &len);
+    nvs_close(h);
+    if (e != ESP_OK || len != sizeof(v) || v.version != SETTINGS_VERSION) return;
+    if (v.span_idx < SPAN_COUNT) span_idx = v.span_idx;
+    if (v.palette_idx < sizeof(palettes) / sizeof(palettes[0])) palette_idx = v.palette_idx;
+    if (v.marks_mode <= 2) marks_mode = v.marks_mode;
+    peak_detector = v.peak_detector;
+    peak_hold = v.peak_hold;
+    flatten = v.flatten;
+    gain_manual = v.gain_manual;
+    if (v.center_mhz >= FREQ_MIN && v.center_mhz <= FREQ_MAX) center_mhz = v.center_mhz;
+    if (v.gain_code >= 0) gain_code = v.gain_code;
+    if (v.range_db >= 10 && v.range_db <= 120) range_db = v.range_db;
+    if (v.ref_offset > -100 && v.ref_offset < 100) ref_offset = v.ref_offset;
+    printf("settings: restored\n");
+}
+
+/* Call every loop: saves once the settings have been stable for a while. */
+static void settings_poll(void) {
+    saved_settings_t now;
+    settings_capture(&now);
+    if (memcmp(&now, &settings_last, sizeof(now))) {
+        settings_last = now; /* changed: restart the quiet period */
+        settings_changed_ms = millis();
+        settings_pending = true;
+        return;
+    }
+    if (!settings_pending || millis() - settings_changed_ms < SETTINGS_SAVE_MS) return;
+    settings_pending = false;
+    nvs_handle_t h;
+    if (nvs_open("bitui", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_blob(h, "spec", &now, sizeof(now)) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
+    printf("settings: saved\n");
 }
 
 static void tune_by(int dir) {
@@ -742,6 +810,12 @@ static void serial_poll(void) {
             case 'C': bit_set_boot_mode(BIT_MODE_CAMRX); break;
             case 'H': bit_set_boot_mode(BIT_MODE_HOST); break;
             case 'I': printf("MODE spectrum\n"); break;
+            case 'F':
+                fasttune_mhz = fasttune_mhz ? 0 : FASTTUNE_MHZ;
+                bit_radio_set_fasttune(fasttune_mhz);
+                printf("FASTTUNE %u\n", fasttune_mhz);
+                break;
+            case 'v': printf("BATT %.0f mV %d%% %s\n", bit_battery_mv(), bit_battery_percent(), bit_battery_charging() ? "charging" : "discharging"); break;
             case 'f': nlen = 0; break;
         }
     }
@@ -853,7 +927,11 @@ void bit_ui_early_init(void) {
 }
 
 void bit_ui_run(void) {
+    settings_load();
+    settings_capture(&settings_last);
     bit_radio_set_bandwidth(spans[span_idx].bw);
+    bit_radio_set_fasttune(fasttune_mhz);
+    apply_gain();
     /* configure buttons after the SPI bus (GPIO13 is a default SPI pin) */
     uint64_t mask = 0;
     for (int i = 0; i < B_COUNT; i++) mask |= 1ULL << btn_pins[i];
@@ -862,6 +940,7 @@ void bit_ui_run(void) {
     fft_init();
     build_palettes();
     wf_clear();
+    bit_battery_init();
     show_toast("Bit spectrum");
     printf("bit-spectrum: gain max %u\n", bit_radio_gain_max());
 
@@ -870,6 +949,8 @@ void bit_ui_run(void) {
     for (;;) {
         scan_buttons();
         serial_poll();
+        bit_battery_sample();
+        settings_poll();
         if (need_clear) {
             need_clear = false;
             wf_clear();
@@ -884,8 +965,11 @@ void bit_ui_run(void) {
         draw(ok);
         if (t1 - last_log > 2000) {
             last_log = t1;
-            printf("span %s centre %d: measure %lu ms, frames %u fails %u floor %.1f dB\n", spans[span_idx].name,
-                   center_mhz, (unsigned long)(t1 - t0), frames, fails, floor_db);
+            printf("prof tune %lu cap %lu mean %lu fft %lu us\n", (unsigned long)prof_us[0],
+                   (unsigned long)prof_us[1], (unsigned long)prof_us[2], (unsigned long)prof_us[3]);
+            printf("span %s centre %d: measure %lu ms, frame %lu ms, frames %u fails %u floor %.1f dB\n",
+                   spans[span_idx].name, center_mhz, (unsigned long)(t1 - t0), (unsigned long)(millis() - t0),
+                   frames, fails, floor_db);
         }
         vTaskDelay(1);
     }

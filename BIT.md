@@ -42,6 +42,25 @@ Boot modes, switched by a reboot with the mode kept in RTC memory (settings → 
 | Camera RX | `bit_camrx.c` | ESP32-CAM video over raw 802.11 (transmitter and PC viewer: [Elwimen/bit-camera](https://github.com/Elwimen/bit-camera)), ROM TJpgDec, LED command back |
 | Host | `receiver.c` | stock ESP-SDR line protocol, burst commands only (RING/SPEC/IQS refused: their SRAM ring overlaps this build's BLE memory); GPIO0–21 protected |
 
+Spectrum screen: battery gauge in the header (`bit_battery.c`, the stock Rev3 method: GPIO3 on
+ADC1, GPIO2 reference calibration; 1 px = 10 %, blue while charging; serial `v` prints it). The
+settings (span, centre, gain, range, palette, strip, PK/AV, hold, flatten) are kept in NVS
+(`bitui`/`spec`), written 2 s after the last change. The boot mode stays RTC-only, so a power
+cycle always starts in spectrum mode.
+
+Retune speed (Bit build only; upstream and T3 keep the stock behaviour and its tests):
+
+| Host command | Default | What |
+|---|---|---|
+| `FASTTUNE <MHz>` | 0 (UI: 150) | reuse the RX DC/gain calibration while the LO stays within this distance; 0 recalibrates on every change (~15–20 ms) |
+| `PLLWAIT <µs>` | 300 | settle delay after a retune (upstream 3000; the LO was settled within ~0.2 ms after jumps up to 590 MHz) |
+| `FREQCAP <MHz> <n>` | | tune and capture n CAP16 samples at 80 MS/s with no host round trip |
+| `TUNETIME?` | | `TUNETIME <recal µs> <prepare µs> <recal count> <fasttune> <pllwait>` |
+
+Frame times on the Bit screen: 80 MHz 19 ms, 120 MHz 31 ms, 200 MHz 55 ms (esp-dsp FFT,
+`FASTTUNE 150`, `PLLWAIT 300`). For stitched host sweeps send `FASTTUNE 1000` and
+`GAIN MANUAL 60`.
+
 Memory: only the 128 KiB block around the snapshot bank (0x3fcc0000–0x3fce0000) is reserved
 (`bit_sram_guard.ld`), which leaves room for the BLE stack.
 
