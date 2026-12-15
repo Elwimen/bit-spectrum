@@ -62,12 +62,31 @@ extern void set_chanfreq(unsigned, unsigned);
 extern void set_rf_freq_offset(unsigned, unsigned, int);
 static void s3_tune(unsigned mhz);
 static int s3_fofs; /* FOFS: PLL offset in kHz, applied from the next tune */
+#ifdef BIT_UI
+/* FASTTUNE: reuse the last DC/gain calibration while the LO stays within
+ * s3_fasttune_mhz of where it was measured (0 = recalibrate on every change). */
+static unsigned s3_fasttune_mhz;
+static uint32_t s3_recal_us, s3_prep_us, s3_recal_count;
+static uint32_t s3_pll_wait_us = 300; /* PLLWAIT: settle delay after a retune (upstream: 3000) */
+#endif
 static void s3_tune(unsigned mhz) {
     static unsigned calibrated_mhz;
+#ifdef BIT_UI
+    unsigned dist = mhz > calibrated_mhz ? mhz - calibrated_mhz : calibrated_mhz - mhz;
+    if ((s3_fasttune_mhz ? dist > s3_fasttune_mhz : dist != 0) || rx_recalibration_stale()) {
+        int64_t t0 = esp_timer_get_time();
+        rx_recalibrate(mhz);
+        s3_recal_us = (uint32_t)(esp_timer_get_time() - t0);
+        s3_recal_count++;
+        calibrated_mhz = mhz;
+    } else
+        s3_recal_us = 0;
+#else
     if (calibrated_mhz != mhz || rx_recalibration_stale()) {
         rx_recalibrate(mhz);
         calibrated_mhz = mhz;
     }
+#endif
     rx_lo_plan_t plan = rx_lo_plan(mhz);
     /* A PLL offset also requires direct tuning on Wi-Fi channel frequencies. */
     bool channel = !s3_fofs && ((mhz >= 2412 && mhz <= 2472 && (mhz - 2412) % 5 == 0) || mhz == 2484);
@@ -137,6 +156,9 @@ static void prepare_rx(void) {
         rx_ready = true;
         return;
     }
+#ifdef BIT_UI
+    int64_t prep_t0 = esp_timer_get_time();
+#endif
     s3_tune(frequency_mhz);
     phy_stop_tx_tone(1);
     phy_pbus_workmode();
@@ -144,8 +166,18 @@ static void prepare_rx(void) {
     phy_pbus_xpd_rx_on(1);
     phy_set_rxclk_en(1);
     rx_lo_select(rx_lo_plan(frequency_mhz).alternate);
+#ifdef BIT_UI
+    /* Bench (Bit, 2026-12-15): after jumps of up to 590 MHz the LO sat on
+     * its final frequency in the first samples with ~0.2 ms here (the internal
+     * 2448 MHz spur landed in the settled bin). Upstream waits 3 ms. */
+    esp_rom_delay_us(s3_pll_wait_us);
+#else
     esp_rom_delay_us(3000);
+#endif
     gain_apply();
+#ifdef BIT_UI
+    s3_prep_us = (uint32_t)(esp_timer_get_time() - prep_t0);
+#endif
     rx_ready = true;
 }
 /* Changing gain needs no channel/PBUS reconfiguration. That setup releases
@@ -539,6 +571,33 @@ static void handle_command(char *line) {
     unsigned n;
     unsigned rate __attribute__((unused)); /* only the diagnostic probes use it */
     char extra;
+#ifdef BIT_UI /* tuning-speed controls, see s3_tune / prepare_rx */
+    if (sscanf(line, "FASTTUNE %u %c", &n, &extra) == 1 && n <= 1000) {
+        s3_fasttune_mhz = n;
+        reply("OK\n");
+        return;
+    }
+    if (sscanf(line, "PLLWAIT %u %c", &n, &extra) == 1 && n <= 10000) {
+        s3_pll_wait_us = n;
+        reply("OK\n");
+        return;
+    }
+    if (sscanf(line, "FREQCAP %u %u %c", &n, &rate, &extra) == 2 && frequency_valid(n) && rate >= 256 &&
+        rate <= IQ_WORDS) {
+        frequency_mhz = n; /* tune, then capture with no host round trip in between */
+        rx_ready = false;
+        prepare_rx();
+        capture(rate, 0, 16);
+        return;
+    }
+    if (!strcmp(line, "TUNETIME?")) {
+        char answer[96];
+        snprintf(answer, sizeof(answer), "TUNETIME %" PRIu32 " %" PRIu32 " %" PRIu32 " %u %" PRIu32 "\n", s3_recal_us,
+                 s3_prep_us, s3_recal_count, s3_fasttune_mhz, s3_pll_wait_us);
+        reply(answer);
+        return;
+    }
+#endif
     if (!strcmp(line, "CAPS")) {
 #ifdef BIT_UI
         reply("CAPS VERSION GPIO UARTBAUD RXLIMITS SERIALLEASE TUNEEXT RX40 RX16 LPFANA GAIN HWAGC IQ8 BITHOST\n");
@@ -659,6 +718,10 @@ bool bit_radio_capture(unsigned n, unsigned divider) {
 
 const uint32_t *bit_radio_samples(void) {
     return IQ_BUFFER;
+}
+
+void bit_radio_set_fasttune(unsigned mhz) {
+    s3_fasttune_mhz = mhz;
 }
 
 void bit_radio_tune(unsigned mhz) {

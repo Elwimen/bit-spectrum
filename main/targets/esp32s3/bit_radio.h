@@ -11,6 +11,8 @@
 bool bit_radio_capture(unsigned n, unsigned divider);
 const uint32_t *bit_radio_samples(void);
 void bit_radio_tune(unsigned mhz);
+/* reuse the RX calibration within this many MHz of where it was made (0 = off) */
+void bit_radio_set_fasttune(unsigned mhz);
 void bit_radio_set_gain(bool manual, unsigned code);
 unsigned bit_radio_gain_max(void);
 /* analog RX low-pass: MHz (0 = widest, ~69 MHz on S3), -1 = PHY default */
