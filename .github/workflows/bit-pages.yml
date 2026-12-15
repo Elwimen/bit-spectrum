@@ -59,6 +59,7 @@ jobs:
           python tools/bit_merge.py build-s3-t3 site/firmware/bit-spectrum-t3s3.bin
           python tools/bit_merge.py build-s3-stock site/firmware/esp-sdr-stock-esp32s3.bin
           printf '{"commit":"%s","date":"%s"}\n' "${GITHUB_SHA::7}" "$(date -u +%Y-%m-%d)" > site/firmware/version.json
+          cp flasher.json site/flasher.json  # this project's entries for the web flasher catalog
           cat > site/index.html <<'HTML'
           <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>bit-spectrum firmware</title>
           <style>body{font:16px/1.5 system-ui,sans-serif;background:#0d1117;color:#e6edf3;max-width:680px;margin:40px auto;padding:0 16px}a{color:#58a6ff}</style></head>

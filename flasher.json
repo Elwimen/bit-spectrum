@@ -1,0 +1,54 @@
+{
+  "firmware": [
+    {
+      "id": "bit-spectrum-bit",
+      "name": "Bit Spectrum (multi-mode)",
+      "board": "CircuitMess Bit (hardware rev 3)",
+      "chip": "ESP32-S3",
+      "description": "2.4 GHz spectrum/waterfall, Wi-Fi sniffer and BLE scanner for Wireshark, ESP32-CAM receiver, ESP-SDR host mode.",
+      "project": "https://github.com/Elwimen/bit-spectrum",
+      "parts": [
+        {
+          "url": "https://elwimen.github.io/bit-spectrum/firmware/bit-spectrum-bit.bin",
+          "offset": 0
+        }
+      ],
+      "rom": true,
+      "after": "hard_reset",
+      "notes": "Replaces the stock CircuitMess firmware. The Bit needs ROM mode. Received signals are weak without an added antenna wire."
+    },
+    {
+      "id": "bit-spectrum-t3s3",
+      "name": "ESP-SDR + SX1262 tools (T3-S3)",
+      "board": "LilyGO T3-S3 V1.2 (SX1262)",
+      "chip": "ESP32-S3",
+      "description": "ESP-SDR host protocol (2.4 GHz spectra, I/Q) plus OLED status and SX1262 LoRa / FSK / RSSI-sweep commands.",
+      "project": "https://github.com/Elwimen/bit-spectrum",
+      "parts": [
+        {
+          "url": "https://elwimen.github.io/bit-spectrum/firmware/bit-spectrum-t3s3.bin",
+          "offset": 0
+        }
+      ],
+      "rom": false,
+      "after": "watchdog",
+      "notes": "Use the watchdog reset: USB/RTS resets leave this board in download mode. SX1262 transmit is limited by the firmware to EU 863-870 MHz rules."
+    },
+    {
+      "id": "esp-sdr-stock-s3",
+      "name": "ESP-SDR (upstream, ESP32-S3)",
+      "board": "any ESP32-S3 board with native USB",
+      "chip": "ESP32-S3",
+      "description": "Plain ESP-SDR receive-only SDR firmware (ESPARGOS/esp-sdr) for use with its browser viewer, loraspy and friends.",
+      "project": "https://github.com/ESPARGOS/esp-sdr",
+      "parts": [
+        {
+          "url": "https://elwimen.github.io/bit-spectrum/firmware/esp-sdr-stock-esp32s3.bin",
+          "offset": 0
+        }
+      ],
+      "rom": false,
+      "after": "hard_reset"
+    }
+  ]
+}
