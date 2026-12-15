@@ -87,8 +87,18 @@ static bool peak_detector = false;
 static unsigned fasttune_mhz = FASTTUNE_MHZ;
 static float ref_offset = 0;   /* dB, Up/Down */
 static int range_db = 40;
-static bool gain_manual = false;
-static int gain_code = 40;
+/* Manual gain, measured on a Bit: index 36-78 is 1.0 dB/step and linear to
+ * -1.5 dBFS (a step at index 30). Fixed gain keeps stitched tiles and
+ * waterfall rows at one level; AGC changes it per capture. The displayed
+ * floor stays at the baseband noise (~35-42 dB) up to 60 and follows the gain
+ * 1:1 from ~66 on, so 66 keeps nearly all the sensitivity with 12 dB more
+ * headroom than 78. */
+#define GAIN_DEFAULT 66
+#define GAIN_REF     60 /* "dB rel" scale: displayed dB at gain 60, minus 100 */
+#define GAIN_MIN     36
+#define GAIN_MAX     78
+static bool gain_manual = true;
+static int gain_code = GAIN_DEFAULT;
 static int palette_idx = 0;
 static int marks_mode = 2;      /* strip: 0 off, 1 Wi-Fi channels, 2 bands + Wi-Fi */
 #define wifi_marks (marks_mode > 0)
@@ -465,9 +475,29 @@ static void draw(bool fresh_row) {
 
     /* spectrum trace */
     lcd_fill_rect(0, SPEC_Y, LCD_W, SPEC_H, black);
-    for (int d = 10; d < range_db; d += 10) {
-        int y = SPEC_Y + SPEC_H - 1 - d * SPEC_H / range_db;
-        for (int x = 0; x < LCD_W; x += 4) lcd_px(x, y, grey);
+    if (gain_manual) {
+        /* Lines at round "dB rel" values: displayed dB minus the gain above
+         * GAIN_REF (1 dB/step), offset so gain 60 reads roughly as dBFS. They stay put on
+         * the signal when the gain changes; the top one is labelled. */
+        float rel_bottom = floor_db - 3 + ref_offset - (gain_code - GAIN_REF) - 100;
+        int top_y = -1, top_v = 0;
+        for (int v = (int)ceilf(rel_bottom / 10) * 10; v < rel_bottom + range_db; v += 10) {
+            int y = SPEC_Y + SPEC_H - 1 - (int)((v - rel_bottom) * SPEC_H / range_db);
+            if (y <= SPEC_Y || y >= SPEC_Y + SPEC_H - 1) continue;
+            for (int x = 0; x < LCD_W; x += 4) lcd_px(x, y, grey);
+            top_y = y, top_v = v;
+        }
+        if (top_y >= 0) {
+            char lb[12];
+            snprintf(lb, sizeof(lb), "%d", top_v);
+            int ty = top_y + 1 + 8 <= SPEC_Y + SPEC_H ? top_y + 1 : top_y - 8;
+            lcd_text(LCD_W - 6 * (int)strlen(lb), ty, lb, grey, grey);
+        }
+    } else {
+        for (int d = 10; d < range_db; d += 10) {
+            int y = SPEC_Y + SPEC_H - 1 - d * SPEC_H / range_db;
+            for (int x = 0; x < LCD_W; x += 4) lcd_px(x, y, grey);
+        }
     }
     for (int x = 0; x < LCD_W; x++) {
         int li = level_index(disp_db[x]);
@@ -503,7 +533,7 @@ static void draw(bool fresh_row) {
         const char *labels[SETTINGS_N];
         char v[SETTINGS_N][12];
         labels[0] = "Gain";
-        if (gain_manual) snprintf(v[0], 12, "%d/%u", gain_code, bit_radio_gain_max());
+        if (gain_manual) snprintf(v[0], 12, "%d dB", gain_code);
         else snprintf(v[0], 12, "AUTO");
         labels[1] = "Range";
         snprintf(v[1], 12, "%ddB", range_db);
@@ -538,15 +568,16 @@ static bool need_clear;
 
 static void apply_gain(void) {
     unsigned mx = bit_radio_gain_max();
+    if (gain_code > GAIN_MAX) gain_code = GAIN_MAX;
+    if (gain_code < GAIN_MIN) gain_code = GAIN_MIN;
     if (gain_code > (int)mx) gain_code = mx;
-    if (gain_code < 0) gain_code = 0;
     bit_radio_set_gain(gain_manual, (unsigned)gain_code);
 }
 
 /* ------------------------------------------------------------------ persistence */
 /* Spectrum settings survive a power cycle in NVS ("bitui"/"spec"). Written
  * only after they have stayed unchanged for SETTINGS_SAVE_MS (flash wear). */
-#define SETTINGS_VERSION 1
+#define SETTINGS_VERSION 2 /* 2: manual gain default, range 36-78 */
 #define SETTINGS_SAVE_MS 2000
 typedef struct {
     uint8_t version, span_idx, palette_idx, marks_mode;
@@ -590,7 +621,7 @@ static void settings_load(void) {
     flatten = v.flatten;
     gain_manual = v.gain_manual;
     if (v.center_mhz >= FREQ_MIN && v.center_mhz <= FREQ_MAX) center_mhz = v.center_mhz;
-    if (v.gain_code >= 0) gain_code = v.gain_code;
+    if (v.gain_code >= GAIN_MIN && v.gain_code <= GAIN_MAX) gain_code = v.gain_code;
     if (v.range_db >= 10 && v.range_db <= 120) range_db = v.range_db;
     if (v.ref_offset > -100 && v.ref_offset < 100) ref_offset = v.ref_offset;
     printf("settings: restored\n");
@@ -634,8 +665,8 @@ static void action(int b, bool repeat) {
             case B_LEFT:
             case B_RIGHT:
                 if (settings_sel == 0) {
-                    if (!gain_manual && d > 0) gain_manual = true, gain_code = 0;
-                    else if (gain_manual && d < 0 && gain_code == 0) gain_manual = false;
+                    if (!gain_manual && d > 0) gain_manual = true, gain_code = GAIN_DEFAULT;
+                    else if (gain_manual && d < 0 && gain_code <= GAIN_MIN) gain_manual = false;
                     else if (gain_manual) gain_code += d * 2;
                     apply_gain();
                 } else if (settings_sel == 1) {
@@ -663,7 +694,8 @@ static void action(int b, bool repeat) {
                     bit_radio_set_bandwidth(spans[span_idx].bw);
                     ref_offset = 0;
                     range_db = 40;
-                    gain_manual = false;
+                    gain_manual = true;
+                    gain_code = GAIN_DEFAULT;
                     apply_gain();
                     need_clear = true;
                     show_toast("reset");

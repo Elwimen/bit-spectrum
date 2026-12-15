@@ -59,7 +59,14 @@ Retune speed (Bit build only; upstream and T3 keep the stock behaviour and its t
 
 Frame times on the Bit screen: 80 MHz 19 ms, 120 MHz 31 ms, 200 MHz 55 ms (esp-dsp FFT,
 `FASTTUNE 150`, `PLLWAIT 300`). For stitched host sweeps send `FASTTUNE 1000` and
-`GAIN MANUAL 60`.
+`GAIN MANUAL 66`.
+
+Gain on this Bit: index 36–78 is 1.0 dB/step and linear to −1.5 dBFS. The spectrum floor stays at
+the baseband noise (~35–42 dB displayed) up to index 60 and follows the gain 1:1 from ~66, so 66
+keeps nearly all the sensitivity with 12 dB more headroom than 78. The spectrum screen defaults
+to manual 66 (range 36–78, below 36 = AGC) and, with manual gain, labels its level lines in
+"dB rel" (displayed dB − (gain − 60) − 100, about dBFS at gain 60), which stay on a signal when
+the gain changes.
 
 Memory: only the 128 KiB block around the snapshot bank (0x3fcc0000–0x3fce0000) is reserved
 (`bit_sram_guard.ld`), which leaves room for the BLE stack.
