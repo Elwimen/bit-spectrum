@@ -36,7 +36,7 @@ Boot modes, switched by a reboot with the mode kept in RTC memory (settings → 
 
 | Mode | File | What |
 |---|---|---|
-| Spectrum | `bit_ui.c` | 1.85–2.75 GHz spectrum + waterfall from snapshot captures (16/40/80 MHz single, 120/200 MHz stitched), widest analog LPF, conjugated (mirrored) I/Q, baseline flattening, peak hold, Wi-Fi channels as resistor-colour bars, BLE advertising channels, EU band plan |
+| Spectrum | `bit_ui.c` | 1.85–2.79 GHz spectrum (LO checked to 2.80 GHz with the internal 48 MHz-harmonic spurs) + waterfall from snapshot captures (16/40/80 MHz single, 120/200 MHz stitched), widest analog LPF, conjugated (mirrored) I/Q, baseline flattening, peak hold, Wi-Fi channels as resistor-colour bars, BLE advertising channels, EU band plan |
 | Wi-Fi sniffer | `bit_sniffer.c` | promiscuous 802.11, channel hopping; frames over USB as `BPK1` → `tools/bit_pcap.py`, Wireshark extcap `BiT:sniffer` (`tools/bit_sniffer_extcap.py`) |
 | BLE scanner | `bit_ble.c` | NimBLE observer, device list; `BLE1` frames → extcap `BiT:ble` (LE link layer, CRC rebuilt) |
 | Camera RX | `bit_camrx.c` | ESP32-CAM video over raw 802.11 (transmitter and PC viewer: [Elwimen/bit-camera](https://github.com/Elwimen/bit-camera)), ROM TJpgDec, LED command back |

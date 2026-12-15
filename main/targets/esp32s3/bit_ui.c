@@ -75,7 +75,8 @@ static const span_cfg_t spans[] = {
 #define SPAN_COUNT ((int)(sizeof(spans) / sizeof(spans[0])))
 
 #define FREQ_MIN 1850
-#define FREQ_MAX 2750
+#define FREQ_MAX 2790 /* display edge; LOs stay below it. LO verified on target to 2800 MHz
+                       * (2784 MHz internal spur in its settled bin); unreliable from ~2810 */
 
 /* ------------------------------------------------------------------ state */
 static int span_idx = 2;
