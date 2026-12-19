@@ -48,6 +48,21 @@ settings (span, centre, gain, range, palette, strip, PK/AV, hold, flatten) are k
 (`bitui`/`spec`), written 2 s after the last change. The boot mode stays RTC-only, so a power
 cycle always starts in spectrum mode.
 
+Geiger clicks and accumulation (settings → Clicks, Lower):
+- **Clicks** off / +6 / +10 / +15 / +20 / +30 dB: each frame, every run of columns above the frame
+  median plus this threshold (dashed cyan line) is one peak, and each peak clicks the buzzer
+  (GPIO16, 1.2 ms LEDC burst at 4 kHz, up to 6 queued, spread over the frame time). Each frame is
+  a 0.2–1 ms snapshot (15 × 1024 samples), so the click rate follows how often a channel is busy, not its level.
+  Detection waits ~20 frames after a reset while the baseline settles.
+- **Lower** Waterfall / Accum: the accumulated spectrum since the last reset, like a gamma
+  spectrometer's: peaks counted per column (bars, log scale, dotted line per decade) with the mean
+  linear power of the displayed trace (yellow line, same level window as the live trace), elapsed
+  time, total peaks and peaks/s. It runs in the background whatever the view, with the click
+  threshold (+10 dB while clicks are off), and resets on retune, span change, Flatten, or A on the
+  Clicks/Lower rows.
+- Serial: `k` next click level, `x` toggle the lower pane, `X` clear the accumulation, `c` print
+  `ACC <s> frames <n> peaks <n> clicks <n> thr <dB>`.
+
 Retune speed (Bit build only; upstream and T3 keep the stock behaviour and its tests):
 
 | Host command | Default | What |

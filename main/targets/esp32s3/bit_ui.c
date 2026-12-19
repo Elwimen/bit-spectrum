@@ -6,8 +6,14 @@
  *   A / B          zoom in / out (16, 40, 80 MHz single capture; 120, 200 MHz swept)
  *   Menu tap       toggle detector: average <-> peak
  *   Menu hold      settings: Up/Down select, Left/Right change, A reset, B/Menu close
+ *
+ * Clicks: every peak above the click threshold (dB over the frame median, the
+ * dashed line) clicks the buzzer once per frame, like a Geiger counter.
+ * Lower pane: waterfall, or the accumulated spectrum since reset (detections
+ * per column, log scale, with the mean power as a line), like a Radiacode.
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +24,7 @@
 #include "esp_err.h"
 #include "bit_radio.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_attr.h"
@@ -110,7 +117,13 @@ static const bit_mode_t mode_ids[] = {BIT_MODE_SNIFFER, BIT_MODE_BLE, BIT_MODE_C
 #define MODE_TARGETS 4
 static bool peak_hold = true;
 static bool flatten = true;     /* subtract the learned receiver response */
-#define SETTINGS_N 7
+/* Click threshold above the frame median; index 0 = clicks off */
+static const uint8_t click_levels[] = {0, 6, 10, 15, 20, 30};
+#define CLICK_LEVELS ((int)(sizeof(click_levels) / sizeof(click_levels[0])))
+static int click_idx = 0;
+static bool accum_view = false; /* lower pane: false waterfall, true accumulated spectrum */
+#define SETTINGS_N 9
+enum { S_GAIN, S_RANGE, S_COLORS, S_STRIP, S_HOLD, S_FLAT, S_CLICK, S_LOWER, S_MODE };
 static bool settings_open = false;
 static int settings_sel = 0;
 static char toast[24];
@@ -119,6 +132,73 @@ static uint32_t toast_until;
 static void show_toast(const char *s) {
     snprintf(toast, sizeof(toast), "%s", s);
     toast_until = millis() + 1500;
+}
+
+/* ------------------------------------------------------------------ clicks
+ * Short LEDC bursts on the buzzer, queued per frame and spaced over the frame
+ * time by a one-shot esp_timer (callback in the esp_timer task). */
+#define CLICK_HZ        4000
+#define CLICK_US        1200  /* burst length: ~5 cycles */
+#define CLICK_GAP_MIN   2500  /* us between clicks */
+#define CLICK_QUEUE_MAX 6
+#define CLICK_LEDC_TIMER LEDC_TIMER_3
+#define CLICK_LEDC_CH    LEDC_CHANNEL_7
+static esp_timer_handle_t click_timer;
+static portMUX_TYPE click_mux = portMUX_INITIALIZER_UNLOCKED;
+static int click_queue;      /* clicks still to play */
+static bool click_on;        /* burst sounding now */
+static uint32_t click_gap_us = CLICK_GAP_MIN;
+static uint32_t click_total; /* clicks requested since boot, for the rate */
+
+static void click_cb(void *arg) {
+    (void)arg;
+    uint32_t next = 0;
+    portENTER_CRITICAL(&click_mux);
+    if (click_on) {
+        click_on = false;
+        next = click_queue > 0 ? click_gap_us : 0;
+    } else if (click_queue > 0) {
+        click_queue--;
+        click_on = true;
+        next = CLICK_US;
+    }
+    bool on = click_on;
+    portEXIT_CRITICAL(&click_mux);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, CLICK_LEDC_CH, on ? 512 : 0); /* 50 % of 10 bit */
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, CLICK_LEDC_CH);
+    if (next) esp_timer_start_once(click_timer, next);
+}
+
+static void click_init(void) {
+    ledc_timer_config_t t = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+                             .timer_num = CLICK_LEDC_TIMER, .freq_hz = CLICK_HZ, .clk_cfg = LEDC_AUTO_CLK};
+    ledc_channel_config_t c = {.gpio_num = PIN_BUZZ, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = CLICK_LEDC_CH,
+                               .timer_sel = CLICK_LEDC_TIMER, .duty = 0, .hpoint = 0};
+    if (ledc_timer_config(&t) != ESP_OK || ledc_channel_config(&c) != ESP_OK) {
+        printf("click: LEDC setup failed\n");
+        return;
+    }
+    esp_timer_create_args_t a = {.callback = click_cb, .name = "click"};
+    if (esp_timer_create(&a, &click_timer) != ESP_OK) click_timer = NULL;
+}
+
+/* Queue n clicks spread over frame_us (the time until the next frame's clicks). */
+static void click_add(int n, uint32_t frame_us) {
+    if (!click_timer || n <= 0) return;
+    click_total += n;
+    uint32_t gap = frame_us / (n + 1);
+    if (gap < CLICK_GAP_MIN) gap = CLICK_GAP_MIN;
+    if (gap > 30000) gap = 30000;
+    bool idle;
+    portENTER_CRITICAL(&click_mux);
+    click_queue += n;
+    if (click_queue > CLICK_QUEUE_MAX) click_queue = CLICK_QUEUE_MAX;
+    click_gap_us = gap;
+    idle = !click_on;
+    portEXIT_CRITICAL(&click_mux);
+    /* Idle and no timer pending: start now. If one is pending this fails
+     * harmlessly and the pending callback picks the queue up. */
+    if (idle && !esp_timer_is_active(click_timer)) esp_timer_start_once(click_timer, 50);
 }
 
 /* ------------------------------------------------------------------ FFT */
@@ -134,6 +214,7 @@ static float floor_db = -1000;
 static float base_db[LCD_W];      /* learned per-column receiver response */
 static int base_frames;           /* frames since the baseline was reset */
 static float disp_db[LCD_W];      /* what is drawn: row_db, or row_db - base_db */
+static float disp_med;             /* median of disp_db this frame */
 
 static void fft_init(void) {
     for (int i = 0; i < N; i++) win[i] = 0.5f - 0.5f * cosf(2 * (float)M_PI * i / (N - 1));
@@ -264,7 +345,54 @@ static bool measure_frame(void) {
     } else {
         memcpy(disp_db, row_db, sizeof(disp_db));
     }
+    memcpy(sorted, disp_db, sizeof(sorted));
+    qsort(sorted, LCD_W, sizeof(float), median_cmp);
+    disp_med = sorted[LCD_W / 2];
     return true;
+}
+
+/* ------------------------------------------------------------------ detection, accumulation
+ * A peak is a run of columns above disp_med + threshold; its column is the
+ * run's maximum. The accumulator counts peaks per column and integrates the
+ * linear power of disp_db since the last reset (retune, span change, A). */
+static uint32_t acc_count[LCD_W];
+static double acc_pow[LCD_W];
+static uint32_t acc_frames, acc_peaks, acc_start_ms;
+static int acc_center = -1, acc_span = -1;
+
+static void accum_reset(void) {
+    memset(acc_count, 0, sizeof(acc_count));
+    memset(acc_pow, 0, sizeof(acc_pow));
+    acc_frames = acc_peaks = 0;
+    acc_start_ms = millis();
+    acc_center = center_mhz;
+    acc_span = span_idx;
+}
+
+static float click_threshold(void) {
+    return disp_med + (click_levels[click_idx] ? click_levels[click_idx] : click_levels[2]);
+}
+
+/* Returns the number of peaks found in this frame. */
+static int detect_and_accumulate(void) {
+    if (acc_center != center_mhz || acc_span != span_idx) accum_reset();
+    const float thr = click_threshold();
+    int peaks = 0;
+    for (int x = 0; x < LCD_W;) {
+        if (disp_db[x] <= thr) {
+            x++;
+            continue;
+        }
+        int best = x;
+        for (; x < LCD_W && disp_db[x] > thr; x++)
+            if (disp_db[x] > disp_db[best]) best = x;
+        acc_count[best]++;
+        peaks++;
+    }
+    for (int x = 0; x < LCD_W; x++) acc_pow[x] += powf(10.f, 0.1f * disp_db[x]);
+    acc_frames++;
+    acc_peaks += peaks;
+    return peaks;
 }
 
 /* ------------------------------------------------------------------ colour */
@@ -427,6 +555,48 @@ static void draw_channels(const span_cfg_t *sc) {
     }
 }
 
+/* Accumulated spectrum in the lower pane: detections per column as bars (log
+ * scale, colour by height), the mean power since reset as a yellow line (same
+ * level window as the live trace), and the elapsed time, counts and rate. */
+#define ACC_TXT_H 9
+static void draw_accum(const uint16_t *pal) {
+    const uint16_t white = lcd_rgb(255, 255, 255), grey = lcd_rgb(60, 60, 60), yellow = lcd_rgb(255, 220, 0);
+    const int h = WF_H - ACC_TXT_H, base = WF_Y + WF_H - 1;
+    lcd_fill_rect(0, WF_Y, LCD_W, WF_H, 0);
+    lcd_fill_rect(0, WF_Y, LCD_W, 1, grey);
+
+    uint32_t s = (millis() - acc_start_ms) / 1000, mx = 0;
+    for (int x = 0; x < LCD_W; x++)
+        if (acc_count[x] > mx) mx = acc_count[x];
+    char t[32];
+    if (s < 6000) snprintf(t, sizeof(t), "%02lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
+    else snprintf(t, sizeof(t), "%luh%02lu", (unsigned long)(s / 3600), (unsigned long)(s / 60 % 60));
+    lcd_text(0, WF_Y + 1, t, white, 0);
+    snprintf(t, sizeof(t), "%lu", (unsigned long)acc_peaks);
+    lcd_text(36, WF_Y + 1, t, lcd_rgb(0, 200, 255), 0);
+    snprintf(t, sizeof(t), "%.1f/s", s ? (float)acc_peaks / s : 0.f);
+    lcd_text(LCD_W - 6 * (int)strlen(t), WF_Y + 1, t, yellow, 0);
+
+    /* log-scale grid: one dotted line per decade of counts */
+    const float lmax = log10f(1.f + (mx > 9 ? mx : 9));
+    for (int dec = 1; powf(10.f, dec) <= (mx > 9 ? mx : 9); dec++) {
+        int y = base - (int)(log10f(1.f + powf(10.f, dec)) / lmax * (h - 1));
+        for (int x = 0; x < LCD_W; x += 4) lcd_px(x, y, grey);
+    }
+    for (int x = 0; x < LCD_W; x++) {
+        if (acc_count[x]) {
+            int bh = 1 + (int)(log10f(1.f + acc_count[x]) / lmax * (h - 1));
+            if (bh > h) bh = h;
+            for (int y = 0; y < bh; y++) lcd_px(x, base - y, pal[64 + y * 191 / h]);
+        }
+        if (acc_frames) {
+            float mdb = 10.f * log10f((float)(acc_pow[x] / acc_frames) + 1e-30f);
+            int ly = level_index(mdb) * h / 256;
+            lcd_px(x, base - (ly < h ? ly : h - 1), yellow);
+        }
+    }
+}
+
 static void draw(bool fresh_row) {
     const uint16_t *pal = palettes[palette_idx];
     const span_cfg_t *sc = &spans[span_idx];
@@ -512,11 +682,21 @@ static void draw(bool fresh_row) {
         }
     }
 
-    /* waterfall (newest on top) */
-    for (int r = 0; r < WF_H; r++) {
-        const uint8_t *src = wf[(wf_head + r) % WF_H];
-        uint16_t *dst = &lcd_fb[(WF_Y + r) * LCD_W];
-        for (int x = 0; x < LCD_W; x++) dst[x] = pal[src[x]];
+    /* click threshold: dashed cyan line */
+    if (click_idx) {
+        int th = level_index(click_threshold()) * SPEC_H / 256;
+        if (th > 0 && th < SPEC_H)
+            for (int x = 0; x < LCD_W; x += 3) lcd_px(x, SPEC_Y + SPEC_H - th, cyan);
+    }
+
+    if (accum_view) {
+        draw_accum(pal);
+    } else { /* waterfall (newest on top) */
+        for (int r = 0; r < WF_H; r++) {
+            const uint8_t *src = wf[(wf_head + r) % WF_H];
+            uint16_t *dst = &lcd_fb[(WF_Y + r) * LCD_W];
+            for (int x = 0; x < LCD_W; x++) dst[x] = pal[src[x]];
+        }
     }
 
     if (toast[0] && millis() < toast_until) {
@@ -526,33 +706,41 @@ static void draw(bool fresh_row) {
     }
 
     if (settings_open) {
-        lcd_fill_rect(8, 30, 112, 94, black);
-        lcd_fill_rect(8, 30, 112, 1, cyan);
-        lcd_fill_rect(8, 123, 112, 1, cyan);
-        lcd_text(12, 33, "SETTINGS", yellow, black);
+        lcd_fill_rect(8, 17, 112, 110, black);
+        lcd_fill_rect(8, 17, 112, 1, cyan);
+        lcd_fill_rect(8, 126, 112, 1, cyan);
+        lcd_text(12, 20, "SETTINGS", yellow, black);
         char line[96];
         const char *labels[SETTINGS_N];
         char v[SETTINGS_N][12];
-        labels[0] = "Gain";
-        if (gain_manual) snprintf(v[0], 12, "%d dB", gain_code);
-        else snprintf(v[0], 12, "AUTO");
-        labels[1] = "Range";
-        snprintf(v[1], 12, "%ddB", range_db);
-        labels[2] = "Colors";
-        snprintf(v[2], 12, "%s", palette_names[palette_idx]);
-        labels[3] = "Strip";
-        snprintf(v[3], 12, "%s", marks_names[marks_mode]);
-        labels[4] = "PeakHold";
-        snprintf(v[4], 12, "%s", peak_hold ? "on" : "off");
-        labels[5] = "Flatten";
-        snprintf(v[5], 12, "%s", flatten ? "on" : "off");
-        labels[6] = "Mode";
-        snprintf(v[6], 12, "%s", mode_names[mode_target]);
+        labels[S_GAIN] = "Gain";
+        if (gain_manual) snprintf(v[S_GAIN], 12, "%d dB", gain_code);
+        else snprintf(v[S_GAIN], 12, "AUTO");
+        labels[S_RANGE] = "Range";
+        snprintf(v[S_RANGE], 12, "%ddB", range_db);
+        labels[S_COLORS] = "Colors";
+        snprintf(v[S_COLORS], 12, "%s", palette_names[palette_idx]);
+        labels[S_STRIP] = "Strip";
+        snprintf(v[S_STRIP], 12, "%s", marks_names[marks_mode]);
+        labels[S_HOLD] = "PeakHold";
+        snprintf(v[S_HOLD], 12, "%s", peak_hold ? "on" : "off");
+        labels[S_FLAT] = "Flatten";
+        snprintf(v[S_FLAT], 12, "%s", flatten ? "on" : "off");
+        labels[S_CLICK] = "Clicks";
+        if (click_idx) snprintf(v[S_CLICK], 12, "+%ddB", click_levels[click_idx]);
+        else snprintf(v[S_CLICK], 12, "off");
+        labels[S_LOWER] = "Lower";
+        snprintf(v[S_LOWER], 12, "%s", accum_view ? "Accum" : "Waterfal");
+        labels[S_MODE] = "Mode";
+        snprintf(v[S_MODE], 12, "%s", mode_names[mode_target]);
         for (int i = 0; i < SETTINGS_N; i++) {
-            snprintf(line, sizeof(line), "%c%-8s %s", i == settings_sel ? '>' : ' ', labels[i], v[i]);
-            lcd_text(12, 44 + i * 10, line, i == settings_sel ? white : grey, black);
+            snprintf(line, sizeof(line), "%c%-8.8s %.11s", i == settings_sel ? '>' : ' ', labels[i], v[i]);
+            lcd_text(12, 30 + i * 9, line, i == settings_sel ? white : grey, black);
         }
-        lcd_text(12, 114, settings_sel == 6 ? "A start B close" : "A reset B close", lcd_rgb(150, 255, 150), black);
+        const char *hint = settings_sel == S_MODE                                 ? "A start B close"
+                           : settings_sel == S_LOWER || settings_sel == S_CLICK ? "A clear B close"
+                                                                                : "A reset B close";
+        lcd_text(12, 115, hint, lcd_rgb(150, 255, 150), black);
     }
     lcd_flush();
 }
@@ -578,14 +766,16 @@ static void apply_gain(void) {
 /* ------------------------------------------------------------------ persistence */
 /* Spectrum settings survive a power cycle in NVS ("bitui"/"spec"). Written
  * only after they have stayed unchanged for SETTINGS_SAVE_MS (flash wear). */
-#define SETTINGS_VERSION 2 /* 2: manual gain default, range 36-78 */
+#define SETTINGS_VERSION 3 /* 2: manual gain default, range 36-78; 3: + clicks, lower pane */
 #define SETTINGS_SAVE_MS 2000
 typedef struct {
     uint8_t version, span_idx, palette_idx, marks_mode;
     uint8_t peak_detector, peak_hold, flatten, gain_manual;
     int16_t center_mhz, gain_code, range_db;
     float ref_offset;
+    uint8_t click_idx, accum_view; /* version 3; a version 2 blob ends before these */
 } saved_settings_t;
+#define SETTINGS_V2_SIZE offsetof(saved_settings_t, click_idx)
 static saved_settings_t settings_last; /* last value seen by settings_poll */
 static uint32_t settings_changed_ms;
 static bool settings_pending;
@@ -604,16 +794,20 @@ static void settings_capture(saved_settings_t *v) {
     v->gain_code = (int16_t)gain_code;
     v->range_db = (int16_t)range_db;
     v->ref_offset = ref_offset;
+    v->click_idx = (uint8_t)click_idx;
+    v->accum_view = accum_view;
 }
 
 static void settings_load(void) {
     nvs_handle_t h;
     saved_settings_t v;
+    memset(&v, 0, sizeof(v));
     size_t len = sizeof(v);
     if (nvs_open("bitui", NVS_READONLY, &h) != ESP_OK) return;
     esp_err_t e = nvs_get_blob(h, "spec", &v, &len);
     nvs_close(h);
-    if (e != ESP_OK || len != sizeof(v) || v.version != SETTINGS_VERSION) return;
+    if (e != ESP_OK) return;
+    if (!(v.version == SETTINGS_VERSION && len == sizeof(v)) && !(v.version == 2 && len == SETTINGS_V2_SIZE)) return;
     if (v.span_idx < SPAN_COUNT) span_idx = v.span_idx;
     if (v.palette_idx < sizeof(palettes) / sizeof(palettes[0])) palette_idx = v.palette_idx;
     if (v.marks_mode <= 2) marks_mode = v.marks_mode;
@@ -625,6 +819,8 @@ static void settings_load(void) {
     if (v.gain_code >= GAIN_MIN && v.gain_code <= GAIN_MAX) gain_code = v.gain_code;
     if (v.range_db >= 10 && v.range_db <= 120) range_db = v.range_db;
     if (v.ref_offset > -100 && v.ref_offset < 100) ref_offset = v.ref_offset;
+    if (v.click_idx < CLICK_LEVELS) click_idx = v.click_idx;
+    accum_view = v.accum_view;
     printf("settings: restored\n");
 }
 
@@ -665,30 +861,40 @@ static void action(int b, bool repeat) {
             case B_DOWN: settings_sel = (settings_sel + 1) % SETTINGS_N; break;
             case B_LEFT:
             case B_RIGHT:
-                if (settings_sel == 0) {
+                if (settings_sel == S_GAIN) {
                     if (!gain_manual && d > 0) gain_manual = true, gain_code = GAIN_DEFAULT;
                     else if (gain_manual && d < 0 && gain_code <= GAIN_MIN) gain_manual = false;
                     else if (gain_manual) gain_code += d * 2;
                     apply_gain();
-                } else if (settings_sel == 1) {
+                } else if (settings_sel == S_RANGE) {
                     range_db += d * 5;
                     if (range_db < 15) range_db = 15;
                     if (range_db > 90) range_db = 90;
-                } else if (settings_sel == 2 && !repeat) {
+                } else if (settings_sel == S_COLORS && !repeat) {
                     palette_idx = (palette_idx + 3 + d) % 3;
-                } else if (settings_sel == 3 && !repeat) {
+                } else if (settings_sel == S_STRIP && !repeat) {
                     marks_mode = (marks_mode + 3 + d) % 3;
-                } else if (settings_sel == 4 && !repeat) {
+                } else if (settings_sel == S_HOLD && !repeat) {
                     peak_hold = !peak_hold;
-                } else if (settings_sel == 5 && !repeat) {
+                } else if (settings_sel == S_FLAT && !repeat) {
                     flatten = !flatten;
-                } else if (settings_sel == 6 && !repeat) {
+                    accum_reset();
+                } else if (settings_sel == S_CLICK && !repeat) {
+                    click_idx += d;
+                    if (click_idx < 0) click_idx = 0;
+                    if (click_idx >= CLICK_LEVELS) click_idx = CLICK_LEVELS - 1;
+                } else if (settings_sel == S_LOWER && !repeat) {
+                    accum_view = !accum_view;
+                } else if (settings_sel == S_MODE && !repeat) {
                     mode_target = (mode_target + MODE_TARGETS + d) % MODE_TARGETS;
                 }
                 break;
             case B_A:
-                if (!repeat && settings_sel == 6) {
+                if (!repeat && settings_sel == S_MODE) {
                     bit_set_boot_mode(mode_ids[mode_target]);
+                } else if (!repeat && (settings_sel == S_LOWER || settings_sel == S_CLICK)) {
+                    accum_reset();
+                    show_toast("accum cleared");
                 } else if (!repeat) {
                     center_mhz = 2442;
                     span_idx = 2;
@@ -786,7 +992,8 @@ static void scan_buttons(void) {
 
 /* ------------------------------------------------------------------ serial
  * Test hooks over USB: l r u d a b = buttons, m = Menu tap, M = Menu hold,
- * f<MHz><newline> = tune, s = print the current row as text. */
+ * f<MHz><newline> = tune, s = print the current row as text, k = next click
+ * level, x = toggle the lower pane, X = clear the accumulation, c = counts. */
 static void dump_row(void) {
     static const char lv[] = " .:-=+*#%@";
     char line[LCD_W / 2 + 1];
@@ -838,6 +1045,17 @@ static void serial_poll(void) {
                 break;
             case 'M': settings_open = !settings_open; break;
             case 's': dump_row(); break;
+            case 'k':
+                click_idx = (click_idx + 1) % CLICK_LEVELS;
+                printf("CLICKS %d dB\n", click_levels[click_idx]);
+                break;
+            case 'x': accum_view = !accum_view; break;
+            case 'X': accum_reset(); break;
+            case 'c':
+                printf("ACC %lu s frames %lu peaks %lu clicks %lu thr %.1f dB\n",
+                       (unsigned long)((millis() - acc_start_ms) / 1000), (unsigned long)acc_frames,
+                       (unsigned long)acc_peaks, (unsigned long)click_total, click_threshold() - disp_med);
+                break;
             case 'S': bit_set_boot_mode(BIT_MODE_SNIFFER); break;
             case 'B': bit_set_boot_mode(BIT_MODE_BLE); break;
             case 'C': bit_set_boot_mode(BIT_MODE_CAMRX); break;
@@ -974,6 +1192,8 @@ void bit_ui_run(void) {
     build_palettes();
     wf_clear();
     bit_battery_init();
+    click_init();
+    accum_reset();
     show_toast("Bit spectrum");
     printf("bit-spectrum: gain max %u\n", bit_radio_gain_max());
 
@@ -989,12 +1209,21 @@ void bit_ui_run(void) {
             wf_clear();
             floor_db = -1000;
             base_frames = 0;
+            accum_reset();
         }
         uint32_t t0 = millis();
         bool ok = measure_frame();
         uint32_t t1 = millis();
-        if (ok) frames++;
-        else fails++;
+        if (ok) {
+            frames++;
+            /* skip the baseline's settling frames: everything stands out then */
+            int peaks = base_frames > 20 ? detect_and_accumulate() : 0;
+            static uint32_t last_t0;
+            if (click_idx && peaks) click_add(peaks, (t0 - last_t0) * 1000u);
+            last_t0 = t0;
+        } else {
+            fails++;
+        }
         draw(ok);
         if (t1 - last_log > 2000) {
             last_log = t1;
